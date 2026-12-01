@@ -1,0 +1,662 @@
+---
+import '../styles/global.css';
+import {
+	procesarInventario,
+	type EstadoDisponibilidad,
+} from '../lib/inventarioEngine';
+
+const articulos = procesarInventario();
+const articulosCriticos = articulos.filter(
+	(articulo) =>
+		articulo.disponibilidad === 'Sin stock' ||
+		articulo.disponibilidad === 'Stock crítico',
+).length;
+const totalAlertas = new Set(articulos.flatMap((articulo) => articulo.alertas)).size;
+const valorTotal = articulos.reduce((total, articulo) => {
+	const stock = Number.isFinite(articulo.stock) ? Math.max(0, articulo.stock) : 0;
+	return total + articulo.costoAcumulado * stock;
+}, 0);
+
+const formatoMoneda = new Intl.NumberFormat('es-CL', {
+	style: 'currency',
+	currency: 'CLP',
+	maximumFractionDigits: 0,
+});
+const formatoNumero = new Intl.NumberFormat('es-CL');
+
+type EstadoVisual = EstadoDisponibilidad | 'Error de integridad';
+const estilosEstado: Record<EstadoVisual, { badge: string; punto: string }> = {
+	'Sin stock': { badge: 'border-rose-300 bg-rose-50 text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300', punto: 'bg-rose-400' },
+	'Bloqueado por insumo faltante': { badge: 'border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200', punto: 'bg-amber-400' },
+	'Stock crítico': { badge: 'border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200', punto: 'bg-amber-400' },
+	Disponible: { badge: 'border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-300', punto: 'bg-emerald-400' },
+	'Error de integridad': { badge: 'border-red-300 bg-red-50 text-red-800 dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-200', punto: 'bg-red-400' },
+};
+
+const obtenerEstadoVisual = (articulo: (typeof articulos)[number]): EstadoVisual =>
+	articulo.alertas.length > 0 ? 'Error de integridad' : articulo.disponibilidad;
+const etiquetaEstado = (estado: EstadoVisual) =>
+	estado === 'Bloqueado por insumo faltante' ? 'Bloqueado por insumo' : estado;
+const obtenerStockVisual = (articulo: (typeof articulos)[number]) => {
+	const stock = Number.isFinite(articulo.stock) ? Math.max(0, articulo.stock) : 0;
+	const minimo = Number.isFinite(articulo.stockMinimo) ? Math.max(0, articulo.stockMinimo ?? 0) : 0;
+	const referencia = Math.max(stock, minimo, 1);
+	return {
+		stock,
+		minimo,
+		porcentaje: Math.min(100, (stock / referencia) * 100),
+		barra: stock <= 0 ? 'bg-rose-400' : stock < minimo ? 'bg-amber-400' : 'bg-emerald-400',
+		texto: stock <= 0 ? 'text-rose-700 dark:text-rose-300' : stock < minimo ? 'text-amber-700 dark:text-amber-200' : 'text-stone-800 dark:text-zinc-200',
+	};
+};
+
+const categorias = [...new Set(articulos.map((articulo) => articulo.categoria))].sort(
+	(a, b) => a.localeCompare(b, 'es'),
+);
+const mapaArticulos = new Map(articulos.map((articulo) => [articulo.id, articulo]));
+const cantidadDependientes = (id: string) => articulos.filter((articulo) => articulo.impactoInverso.includes(id)).length;
+const hayCiclo = (articulo: (typeof articulos)[number]) => articulo.alertas.some((alerta) => alerta.toLowerCase().includes('circular'));
+const hayDependenciaRota = (articulo: (typeof articulos)[number]) => articulo.alertas.some((alerta) => alerta.toLowerCase().includes('inexistente'));
+const obtenerArbolDependencias = (
+	id: string,
+	visitados: Set<string> = new Set(),
+	nivel = 0,
+): Array<{
+	id: string;
+	cantidad: number;
+	nombre: string | null;
+	stock: number | null;
+	disponibilidad: string | null;
+	nivel: number;
+	circular: boolean;
+}> => {
+	const articulo = mapaArticulos.get(id);
+	if (!articulo) return [];
+	const visitadosRama = new Set(visitados);
+	visitadosRama.add(id);
+	return (articulo.dependencias ?? []).flatMap((dependencia) => {
+		const hijo = mapaArticulos.get(dependencia.id);
+		const circular = visitadosRama.has(dependencia.id);
+		const nodo = {
+			id: dependencia.id,
+			cantidad: dependencia.cantidad,
+			nombre: hijo?.nombre ?? null,
+			stock: hijo?.stock ?? null,
+			disponibilidad: hijo?.disponibilidad ?? null,
+			nivel: nivel + 1,
+			circular,
+		};
+		if (!hijo || circular) return [nodo];
+		return [nodo, ...obtenerArbolDependencias(hijo.id, new Set(visitadosRama), nivel + 1)];
+	});
+};
+const obtenerDetalle = (articulo: (typeof articulos)[number]) =>
+	JSON.stringify({
+		nombre: articulo.nombre,
+		id: articulo.id,
+		categoria: articulo.categoria,
+		descripcion: articulo.descripcion ?? 'Sin descripción',
+		costoUnitario: articulo.costoUnitario,
+		costoAcumulado: articulo.costoAcumulado,
+		dependencias: obtenerArbolDependencias(articulo.id),
+		alertas: articulo.alertas,
+		alertasCriticas: articulo.alertasCriticas,
+		tieneImpactoInverso: articulo.impactoInverso.length > 0,
+		kitsAfectados: articulo.impactoInverso.flatMap((id) => {
+			const dependiente = mapaArticulos.get(id);
+			return dependiente?.esKit
+				? [{ id: dependiente.id, nombre: dependiente.nombre, disponibilidad: dependiente.disponibilidad }]
+				: [];
+		}),
+	});
+---
+
+<html lang="es" style="background-color: #0B0D12; color: #FAF9F6;">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width" />
+		<meta name="generator" content={Astro.generator} />
+		<meta name="theme-color" content="#0B0D12" />
+		<script is:inline>
+			(() => {
+				let theme = 'dark';
+				try {
+					theme = localStorage.getItem('theme') === 'light' ? 'light' : 'dark';
+				} catch {}
+				const root = document.documentElement;
+				const dark = theme === 'dark';
+				root.classList.toggle('dark', dark);
+				root.style.backgroundColor = dark ? '#0B0D12' : '#FAF9F6';
+				root.style.color = dark ? '#FAF9F6' : '#1C1917';
+			})();
+		</script>
+		<title>ChiloéFab · Control de Taller & Suministros</title>
+	</head>
+	<body class="min-h-screen bg-stone-100 text-stone-900 antialiased dark:bg-zinc-950 dark:text-zinc-100">
+		<header class="topbar">
+  <a class="brand" href="/" aria-label="ChiloéFab, inicio">
+    <span class="brand-mark"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none"><path d="M3.5 7.5 12 3l8.5 4.5v9L12 21l-8.5-4.5v-9Z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M8 5.2 16 9.6v4.8M4 7.8l8 4.4 8-4.4M12 12.2v8.3" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+    <span class="brand-name">ChiloéFab</span><span class="brand-descriptor">Control de Taller &amp; Suministros</span>
+  </a>
+<button id="theme-toggle" type="button" aria-label="Cambiar a modo claro" class="theme-button">
+    <svg id="theme-sun-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" class="h-4 w-4"><circle cx="12" cy="12" r="4" stroke="currentColor" stroke-width="1.7"/><path d="M12 2v2m0 16v2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M2 12h2m16 0h2M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+    <svg id="theme-moon-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" class="hidden h-4 w-4"><path d="M20.5 15.5A8.5 8.5 0 0 1 8.5 3.5 8.5 8.5 0 1 0 20.5 15.5Z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>
+    <span id="theme-toggle-label">Modo oscuro</span>
+  </button>
+</header>
+
+		<main class="mx-auto max-w-6xl px-6 py-6">
+			<section aria-label="Indicadores principales" class="mb-5 grid grid-cols-2 gap-3 lg:grid-cols-4">
+				<article class="rounded-lg border border-zinc-200 dark:border-zinc-800/80 bg-white dark:bg-zinc-900 p-3.5 shadow-xs">
+					<div class="flex items-start justify-between gap-4">
+						<div><p class="text-xs font-medium text-stone-600 dark:text-zinc-400">Total de artículos</p><p class="mt-1 tabular-nums text-xl font-semibold text-stone-900 dark:text-white">{formatoNumero.format(articulos.length)}</p><p class="mt-0.5 text-[11px] text-stone-500 dark:text-zinc-400">Artículos y kits bajo gestión</p></div>
+						<span class="rounded-lg bg-amber-400/10 p-2 text-amber-700 dark:text-amber-300"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" class="h-5 w-5"><path d="M4 7.5 12 3l8 4.5v9L12 21l-8-4.5v-9Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 5.3 16 10v4M4.5 7.8 12 12l7.5-4.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+					</div>
+				</article>
+				<article class="rounded-lg border border-zinc-200 dark:border-zinc-800/80 bg-white dark:bg-zinc-900 p-3.5 shadow-xs">
+					<div class="flex items-start justify-between gap-4">
+						<div><p class="text-xs font-medium text-stone-600 dark:text-zinc-400">Sin stock o críticos</p><p class="mt-1 tabular-nums text-xl font-semibold text-stone-900 dark:text-white">{formatoNumero.format(articulosCriticos)}</p><p class="mt-0.5 text-[11px] text-stone-500 dark:text-zinc-400">Sin stock o bajo el mínimo</p></div>
+						<span class="rounded-lg bg-amber-400/10 p-2 text-amber-700 dark:text-amber-300"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" class="h-5 w-5"><path d="M12 3 2.8 19h18.4L12 3Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M12 9v4m0 3h.01" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></span>
+					</div>
+				</article>
+				<article class="rounded-lg border border-zinc-200 dark:border-zinc-800/80 bg-white dark:bg-zinc-900 p-3.5 shadow-xs">
+					<div class="flex items-start justify-between gap-4">
+						<div><p class="text-xs font-medium text-stone-600 dark:text-zinc-400">Alertas de integridad</p><p class="mt-1 tabular-nums text-xl font-semibold text-stone-900 dark:text-white">{formatoNumero.format(totalAlertas)}</p><p class="mt-0.5 text-[11px] text-stone-500 dark:text-zinc-400">Ciclos, huérfanos y datos inválidos</p></div>
+						<span class="rounded-lg bg-amber-400/10 p-2 text-amber-700 dark:text-amber-300"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" class="h-5 w-5"><path d="M12 3a7 7 0 0 0-4 12.74V19h8v-3.26A7 7 0 0 0 12 3Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M9 22h6m-3-15v4m0 3h.01" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></span>
+					</div>
+				</article>
+				<article class="rounded-lg border border-zinc-200 dark:border-zinc-800/80 bg-white dark:bg-zinc-900 p-3.5 shadow-xs">
+					<div class="flex items-start justify-between gap-4">
+						<div><p class="text-xs font-medium text-stone-600 dark:text-zinc-400">Valor acumulado</p><p class="mt-1 tabular-nums text-xl font-semibold text-stone-900 dark:text-white">{formatoMoneda.format(valorTotal)}</p><p class="mt-0.5 text-[11px] text-stone-500 dark:text-zinc-400">Costo acumulado valorizado en stock</p></div>
+						<span class="rounded-lg bg-emerald-400/10 p-2 text-emerald-700 dark:text-emerald-300"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" class="h-5 w-5"><path d="M12 3v18m5-13.5c0-1.38-1.8-2.5-4-2.5s-4 1.12-4 2.5 1.8 2.5 4 2.5 4 1.12 4 2.5-1.8 2.5-4 2.5-4 1.12-4 2.5S10.8 20 13 20s4-1.12 4-2.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></span>
+					</div>
+				</article>
+			</section>
+
+			
+
+			<section id="tableView" class="mt-5 overflow-hidden rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900" aria-labelledby="inventory-heading">
+				<div class="catalog-header">
+  <div class="catalog-title"><span class="eyebrow">Taller · Catálogo técnico</span><h2 id="inventory-heading">Inventario de taller</h2></div>
+  <nav class="catalog-controls" aria-label="Filtros del inventario">
+    <div id="quick-filter-tabs" class="quick-tabs" role="group" aria-label="Filtrar artículos">
+      <button type="button" data-audit="all" aria-pressed="true">Todos</button><button type="button" data-audit="kits" aria-pressed="false">Kits</button><button type="button" data-audit="critical" aria-pressed="false">Alertas críticas</button><button type="button" data-audit="out" aria-pressed="false">Sin stock</button>
+    </div>
+    <label class="search-wrap"><span class="sr-only">Buscar por nombre o ID</span><input id="inventory-search" type="search" placeholder="Buscar en el taller…" /></label>
+    <label class="sr-only" for="category-filter">Categoría</label><select id="category-filter" aria-label="Filtrar categoría"><option value="">Todas las áreas</option>{categorias.map((categoria) => <option value={categoria}>{categoria}</option>)}</select>
+    <label class="sr-only" for="availability-filter">Disponibilidad</label><select id="availability-filter" aria-label="Filtrar disponibilidad"><option value="">Todos los estados</option><option value="Disponible">Disponible</option><option value="Stock crítico">Stock crítico</option><option value="Bloqueado por insumo faltante">Bloqueado por insumo faltante</option><option value="Sin stock">Sin stock</option></select>
+    <label class="sr-only" for="sort-order">Ordenar</label><select id="sort-order" aria-label="Ordenar inventario"><option value="name-asc">Nombre A–Z</option><option value="cost-desc">Costo mayor</option><option value="cost-asc">Costo menor</option><option value="stock-desc">Stock mayor</option><option value="stock-asc">Stock menor</option></select>
+    <p id="resultCount" class="result-count" aria-live="polite">{articulos.length} artículos</p>
+    <div class="view-switch" role="group" aria-label="Cambiar vista"><button id="table-view-button" type="button" aria-pressed="true">Tabla</button><button id="cards-view-button" type="button" aria-pressed="false">Fichas</button></div>
+  </nav>
+</div>
+<div class="overflow-x-auto md:overflow-x-visible">
+					<table class="w-full table-auto text-left">
+						<thead class="sticky top-16 z-10 bg-white dark:bg-zinc-900/95 text-xs uppercase tracking-wider text-stone-600 dark:text-zinc-400 backdrop-blur">
+							<tr><th scope="col" class="w-[25%] px-3 py-3 sm:px-5">Artículo</th><th scope="col" class="w-[12%] px-2 py-3 sm:px-3">Categoría</th><th scope="col" class="w-[8%] px-2 py-3 sm:px-3">Tipo</th><th scope="col" class="w-[14%] px-2 py-3 sm:px-3">Stock</th><th scope="col" class="w-[15%] px-2 py-3 text-right sm:px-3">Costo acumulado</th><th scope="col" class="w-[15%] px-2 py-3 sm:px-3">Cadena / Relaciones</th><th scope="col" class="w-[11%] px-3 py-3 sm:px-4">Estado</th></tr>
+						</thead>
+						<tbody id="tableItems" class="divide-y divide-slate-200 dark:divide-slate-800">
+							{articulos.map((articulo) => {
+								const estado = obtenerEstadoVisual(articulo);
+								const estilo = estilosEstado[estado];
+								const stock = obtenerStockVisual(articulo);
+								return (
+									<tr data-inventory-item data-name={articulo.nombre} data-id={articulo.id} data-detail={obtenerDetalle(articulo)} data-category={articulo.categoria} data-availability={articulo.disponibilidad} data-cost={articulo.costoAcumulado} data-stock={stock.stock} data-stock-risk={stock.stock <= 0 ? 'true' : 'false'} data-cycle={hayCiclo(articulo)} data-broken={hayDependenciaRota(articulo)} data-blocked-kit={articulo.esKit && articulo.disponibilidad === 'Bloqueado por insumo faltante'} data-kit={articulo.esKit} tabindex="0" aria-haspopup="dialog" aria-label={'Ver detalle de ' + articulo.nombre} class="cursor-pointer transition-colors duration-150 hover:bg-stone-100 dark:hover:bg-zinc-800/50 focus:bg-stone-100 dark:focus:bg-zinc-800/70 focus:outline-none">
+										<td class="px-4 py-3 align-middle sm:px-5">
+											<div class="flex items-start gap-2">
+												<p class="line-clamp-2 font-medium leading-5 text-stone-900 dark:text-zinc-100" title={articulo.nombre}>{articulo.nombre}</p>
+												{articulo.alertas.length > 0 && <span class="mt-0.5 shrink-0 text-amber-300" title="Este artículo tiene alertas de integridad"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" class="h-4 w-4"><path d="M12 3 2.8 19h18.4L12 3Z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M12 9v4m0 3h.01" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></span>}
+											</div>
+											<p class="mt-1 line-clamp-2 text-xs leading-4 text-stone-500 dark:text-zinc-400" title={articulo.descripcion ?? 'Sin descripción'}>{articulo.descripcion ?? 'Sin descripción'}</p>
+										</td>
+										<td class="break-words px-4 py-3 text-sm capitalize text-stone-600 dark:text-zinc-400 sm:px-3">{articulo.categoria}</td>
+										<td class="px-4 py-3 sm:px-3"><span class="rounded-md border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-950/70 px-2 py-1 text-xs text-stone-700 dark:text-zinc-300">{articulo.esKit ? 'Kit' : 'Producto'}</span></td>
+										<td class="px-4 py-3 sm:px-3">
+											<div class="flex items-center justify-between gap-3"><span class:list={['tabular-nums text-sm font-semibold', stock.texto]}>{formatoNumero.format(articulo.stock)}</span><span class="text-[10px] text-stone-500 dark:text-zinc-400">{articulo.stockMinimo === undefined ? 'Sin mínimo' : `mín. ${formatoNumero.format(stock.minimo)}`}</span></div>
+											<div class="mt-2 h-1.5 overflow-hidden rounded-full bg-slate-200 dark:bg-zinc-800"><div class:list={['h-full rounded-full transition-all', stock.barra]} style={`width: ${stock.porcentaje}%`}></div></div>
+										</td>
+										<td class="break-words px-4 py-3 text-right tabular-nums text-xs text-stone-700 dark:text-zinc-300 sm:px-3 sm:text-sm">{formatoMoneda.format(articulo.costoAcumulado)}</td><td class="px-4 py-3 text-[11px] text-stone-600 dark:text-zinc-400"><span class="font-mono">{articulo.dependencias?.length ?? 0}</span> insumos · <span class="font-mono">{cantidadDependientes(articulo.id)}</span> dependientes</td><td class="px-4 py-3 sm:px-4"><span class:list={['inline-flex max-w-full items-center gap-1.5 whitespace-normal rounded-full border px-2 py-0.5 text-[11px] font-medium leading-4 sm:px-2.5 sm:text-xs', estilo.badge]} title={estado}><span class:list={['h-1.5 w-1.5 shrink-0 rounded-full', estilo.punto]}></span>{etiquetaEstado(estado)}</span></td>
+									</tr>
+								);
+							})}
+						</tbody>
+					</table>
+				</div>
+			</section>
+
+			<section id="cardsView" class="mt-5 hidden" aria-label="Inventario en vista de tarjetas">
+				<div id="cardItems" class="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
+					{articulos.map((articulo) => {
+						const estado = obtenerEstadoVisual(articulo);
+						const estilo = estilosEstado[estado];
+						const stock = obtenerStockVisual(articulo);
+						return (
+							<article data-inventory-item data-name={articulo.nombre} data-id={articulo.id} data-detail={obtenerDetalle(articulo)} data-category={articulo.categoria} data-availability={articulo.disponibilidad} data-cost={articulo.costoAcumulado} data-stock={stock.stock} data-stock-risk={stock.stock <= 0 ? 'true' : 'false'} data-cycle={hayCiclo(articulo)} data-broken={hayDependenciaRota(articulo)} data-blocked-kit={articulo.esKit && articulo.disponibilidad === 'Bloqueado por insumo faltante'} data-kit={articulo.esKit} tabindex="0" aria-haspopup="dialog" aria-label={'Ver detalle de ' + articulo.nombre} class:list={["aether-card cursor-pointer rounded-lg border border-zinc-200 dark:border-zinc-800/80 bg-white dark:bg-zinc-900 p-3.5 shadow-xs transition-colors duration-150 hover:border-stone-300 dark:hover:border-stone-700 hover:bg-stone-100 dark:hover:bg-zinc-900 focus:outline-none focus:ring-2 focus:ring-amber-500/20", estado === "Disponible" ? "border-t-emerald-500" : "border-t-amber-500"]}><span class="category-tag">{articulo.categoria}</span>
+								<div class="flex items-start justify-between gap-3">
+									<div class="min-w-0">
+										<p class="text-[11px] font-semibold uppercase tracking-[0.15em] text-stone-500 dark:text-zinc-400">{articulo.id}</p>
+										<div class="mt-2 flex items-start gap-2"><h3 class="line-clamp-2 min-h-10 font-semibold leading-5 text-stone-900 dark:text-white" title={articulo.nombre}>{articulo.nombre}</h3>{articulo.alertas.length > 0 && <span class="mt-0.5 shrink-0 text-amber-300" title="Alerta de integridad"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" class="h-4 w-4"><path d="M12 3 2.8 19h18.4L12 3Z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M12 9v4m0 3h.01" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></span>}</div>
+									</div>
+									<span class:list={['inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium', estilo.badge]} title={estado}><span class:list={['h-1.5 w-1.5 rounded-full', estilo.punto]}></span>{etiquetaEstado(estado)}</span>
+								</div>
+								<p class="mt-3 line-clamp-2 min-h-9 text-sm leading-[1.125rem] text-stone-600 dark:text-zinc-400" title={articulo.descripcion ?? 'Sin descripción'}>{articulo.descripcion ?? 'Sin descripción'}</p>
+								<div class="mt-4 flex items-center justify-between text-xs text-stone-500 dark:text-zinc-400"><span class="capitalize">{articulo.categoria} · {articulo.esKit ? 'Kit' : 'Producto'}</span><span class="tabular-nums">Stock <strong class:list={['ml-1 font-semibold', stock.texto]}>{formatoNumero.format(articulo.stock)}</strong></span></div>
+								<div class="mt-2 h-1.5 overflow-hidden rounded-full bg-slate-200 dark:bg-zinc-800"><div class:list={['h-full rounded-full', stock.barra]} style={`width: ${stock.porcentaje}%`}></div></div>
+								<div class="mt-4 border-t border-stone-200 dark:border-zinc-800 pt-3"><p class="text-[10px] font-semibold uppercase tracking-widest text-stone-500 dark:text-zinc-400">Insumos directos</p><div class="mt-2 flex flex-wrap gap-1.5">{(articulo.dependencias ?? []).length ? articulo.dependencias?.map((dep) => <span class="rounded border border-stone-300 dark:border-zinc-700 px-2 py-1 text-[10px] text-stone-600 dark:text-zinc-300">{mapaArticulos.get(dep.id)?.nombre ?? dep.id} · {dep.cantidad}</span>) : <span class="text-[10px] text-stone-500">Sin insumos</span>}</div></div><div class="mt-4 flex items-end justify-between border-t border-stone-200 dark:border-zinc-800 pt-3"><span class="text-[11px] text-stone-500 dark:text-zinc-400">Costo acumulado</span><span class="tabular-nums text-sm font-semibold text-stone-800 dark:text-zinc-200">{formatoMoneda.format(articulo.costoAcumulado)}</span></div><span class="barcode" aria-label="Código de barras decorativo"></span>
+							</article>
+						);
+					})}
+				</div>
+			</section>
+
+			<div id="emptyState" class="mt-5 hidden rounded-xl border border-dashed border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900/60 px-6 py-14 text-center" role="status" aria-live="polite">
+				<div class="mx-auto flex h-11 w-11 items-center justify-center rounded-full border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-stone-500 dark:text-zinc-400"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" class="h-5 w-5"><circle cx="10.8" cy="10.8" r="6.8" stroke="currentColor" stroke-width="1.6"/><path d="m16 16 4.2 4.2M8 10.8h5.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></div>
+				<h2 class="mt-4 text-sm font-semibold text-stone-800 dark:text-zinc-200">No se encontraron artículos</h2><p class="mt-0.5 text-[11px] text-stone-500 dark:text-zinc-400">Ajusta la búsqueda o los filtros para ver resultados.</p>
+			</div>
+		</main>
+
+		<dialog id="article-modal" hidden aria-labelledby="modal-name" class="fixed inset-y-0 right-0 m-0 ml-auto h-full max-h-full w-full max-w-xl overflow-y-auto border-l border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 p-0 text-stone-900 dark:text-zinc-100 shadow-2xl shadow-black/50 backdrop:bg-slate-950/75 backdrop:backdrop-blur-sm">
+			<div class="sticky top-0 z-10 border-b border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-950/95 px-4 pt-6 pb-3 backdrop-blur sm:px-7">
+				<div class="flex items-start justify-between gap-4"><div class="min-w-0"><p id="modal-id" class="text-[11px] font-semibold uppercase tracking-[0.17em] text-amber-400"></p><h2 id="modal-name" class="mt-1 line-clamp-2 text-lg font-semibold leading-6 text-stone-900 dark:text-white"></h2><p id="modal-category" class="mt-1 text-xs capitalize text-stone-500 dark:text-zinc-400"></p></div>
+					<button id="close-article-modal" type="button" aria-label="Cerrar detalle" class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-stone-600 dark:text-zinc-400 transition hover:text-stone-900 dark:hover:text-white focus:outline-none focus:ring-2 focus:ring-amber-500/30"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" class="h-4 w-4"><path d="m6 6 12 12M18 6 6 18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></button>
+				</div>
+			</div>
+			<div class="space-y-5 p-6">
+				<section class="rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/70 p-4"><h3 class="text-[11px] font-semibold uppercase tracking-[0.15em] text-stone-500 dark:text-zinc-400">Descripción completa</h3><p id="modal-description" class="mt-2 whitespace-pre-wrap break-words text-sm leading-6 text-stone-700 dark:text-zinc-300"></p></section>
+				<section><h3 class="text-[11px] font-semibold uppercase tracking-[0.15em] text-stone-500 dark:text-zinc-400">Resumen financiero</h3><div class="mt-2 grid grid-cols-2 gap-3"><div class="rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/70 p-4"><p class="text-[11px] text-stone-500 dark:text-zinc-400">Costo unitario base</p><p id="modal-base-cost" class="mt-2 tabular-nums text-base font-semibold text-stone-800 dark:text-zinc-200"></p></div><div class="rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/20 p-4"><p class="text-[11px] text-amber-700 dark:text-amber-300/70">Costo acumulado</p><p id="modal-accumulated-cost" class="mt-2 tabular-nums text-base font-semibold text-amber-800 dark:text-amber-100"></p></div></div></section>
+				<section><div class="flex items-center justify-between"><h3 class="text-[11px] font-semibold uppercase tracking-[0.15em] text-stone-500 dark:text-zinc-400">Flujo de dependencias</h3><span class="text-[10px] text-stone-600">Ramas y ciclos</span></div><div id="dependency-flow" class="mt-3 rounded-xl border border-stone-200 dark:border-zinc-800 p-3"><div class="flow-node">Productos dependientes</div><div class="flow-connector"></div><div id="flow-current" class="flow-node">Artículo actual</div><div class="flow-connector"></div><ul id="modal-dependencies" class="space-y-2 border-l border-stone-200 dark:border-zinc-800 pl-3"></ul></div></section>
+				<section><h3 class="text-[11px] font-semibold uppercase tracking-[0.15em] text-stone-500 dark:text-zinc-400">Validación de integridad</h3><ul id="modal-alerts" class="mt-3 space-y-2"></ul></section>
+				<section class="rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/20 p-4"><h3 class="text-sm font-semibold text-amber-800 dark:text-amber-100">Impacto en cadena de suministro</h3><p class="mt-1 text-xs leading-5 text-stone-500 dark:text-zinc-400">Kits que se detendrían si este artículo no está disponible.</p><button id="simulate-stockout" type="button" hidden class="mt-3 rounded-lg border border-rose-300 px-3 py-2 text-xs font-semibold text-rose-700 transition-colors duration-150 hover:bg-rose-100 dark:border-rose-500/40 dark:text-rose-300 dark:hover:bg-rose-500/10">Simular quiebre de stock (Stock = 0)</button><p id="simulation-note" class="mt-2 hidden text-xs font-medium text-rose-700 dark:text-rose-300">Simulación activa: kits afectados resaltados; inventario sin cambios.</p><ul id="modal-impact" class="mt-3 space-y-2"></ul></section>
+			</div>
+		</dialog>
+<script>
+	const searchInput = document.querySelector<HTMLInputElement>('#inventory-search');
+	const categoryFilter = document.querySelector<HTMLSelectElement>('#category-filter');
+	const availabilityFilter = document.querySelector<HTMLSelectElement>('#availability-filter');
+	const sortOrder = document.querySelector<HTMLSelectElement>('#sort-order');
+	const tableViewButton = document.querySelector<HTMLButtonElement>('#table-view-button');
+	const cardsViewButton = document.querySelector<HTMLButtonElement>('#cards-view-button');
+	const resultCount = document.querySelector<HTMLParagraphElement>('#resultCount');
+	const tableView = document.querySelector<HTMLElement>('#tableView');
+	const cardsView = document.querySelector<HTMLElement>('#cardsView');
+	const emptyState = document.querySelector<HTMLElement>('#emptyState');
+	const tableItems = document.querySelector<HTMLTableSectionElement>('#tableItems');
+	const cardItems = document.querySelector<HTMLDivElement>('#cardItems');
+	const articleModal = document.querySelector<HTMLDialogElement>('#article-modal');
+	const closeArticleModal = document.querySelector<HTMLButtonElement>('#close-article-modal');
+	const themeToggle = document.querySelector<HTMLButtonElement>('#theme-toggle');
+	const themeToggleLabel = document.querySelector<HTMLSpanElement>('#theme-toggle-label');
+	const themeSunIcon = document.querySelector<SVGSVGElement>('#theme-sun-icon');
+	const themeMoonIcon = document.querySelector<SVGSVGElement>('#theme-moon-icon');
+	const modalName = document.querySelector<HTMLHeadingElement>('#modal-name');
+	const modalId = document.querySelector<HTMLParagraphElement>('#modal-id');
+	const modalCategory = document.querySelector<HTMLParagraphElement>('#modal-category');
+	const modalDescription = document.querySelector<HTMLParagraphElement>('#modal-description');
+	const modalBaseCost = document.querySelector<HTMLParagraphElement>('#modal-base-cost');
+	const modalAccumulatedCost = document.querySelector<HTMLParagraphElement>('#modal-accumulated-cost');
+	const modalDependencies = document.querySelector<HTMLUListElement>('#modal-dependencies');
+	const modalAlerts = document.querySelector<HTMLUListElement>('#modal-alerts');
+	const modalImpact = document.querySelector<HTMLUListElement>('#modal-impact');
+	const auditButtons = document.querySelectorAll<HTMLButtonElement>('[data-audit]');
+	const simulateStockout = document.querySelector<HTMLButtonElement>('#simulate-stockout');
+	const simulationNote = document.querySelector<HTMLElement>('#simulation-note');
+	const flowCurrent = document.querySelector<HTMLElement>('#flow-current');
+
+if (
+	searchInput && categoryFilter && availabilityFilter && sortOrder && tableViewButton &&
+	cardsViewButton && resultCount && tableView && cardsView && emptyState && tableItems && cardItems &&
+	articleModal && closeArticleModal && themeToggle && themeToggleLabel && themeSunIcon && themeMoonIcon &&
+	modalName && modalId && modalCategory && modalDescription &&
+	modalBaseCost && modalAccumulatedCost && modalDependencies && modalAlerts && modalImpact
+) {
+	let activeView: 'table' | 'cards' = 'table';
+	let activeTrigger: HTMLElement | null = null;
+	let activeAudit = 'all';
+	let activeDetail: ArticleDetail | null = null;
+
+	function applyTheme(theme: 'dark' | 'light', persist = false) {
+		const dark = theme === 'dark';
+		const root = document.documentElement;
+		root.classList.toggle('dark', dark);
+		root.style.backgroundColor = dark ? '#0B0D12' : '#FAF9F6';
+		root.style.color = dark ? '#FAF9F6' : '#1C1917';
+		document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')?.setAttribute('content', dark ? '#0B0D12' : '#FAF9F6');
+		themeToggleLabel.textContent = dark ? 'Modo oscuro' : 'Modo claro';
+		themeToggle.setAttribute('aria-label', dark ? 'Cambiar a modo claro' : 'Cambiar a modo oscuro');
+		themeSunIcon.classList.toggle('hidden', !dark);
+		themeMoonIcon.classList.toggle('hidden', dark);
+		if (persist) {
+			try {
+				localStorage.setItem('theme', theme);
+			} catch {}
+		}
+	}
+
+	applyTheme(document.documentElement.classList.contains('dark') ? 'dark' : 'light');
+	themeToggle.addEventListener('click', () => {
+		applyTheme(document.documentElement.classList.contains('dark') ? 'light' : 'dark', true);
+	});
+
+	const inventoryElements = [
+		...tableItems.querySelectorAll<HTMLElement>('[data-inventory-item]'),
+		...cardItems.querySelectorAll<HTMLElement>('[data-inventory-item]'),
+	];
+	const tableElements = Array.from(tableItems.querySelectorAll<HTMLElement>('[data-inventory-item]'));
+	const cardElements = Array.from(cardItems.querySelectorAll<HTMLElement>('[data-inventory-item]'));
+
+	function sortElements(elements: HTMLElement[], container: HTMLElement, sortBy: string) {
+		const sorted = [...elements].sort((a, b) => {
+			if (sortBy === 'name-asc') {
+				return (a.dataset.name ?? '').localeCompare(b.dataset.name ?? '', 'es', { sensitivity: 'base' });
+			}
+			const field = sortBy.startsWith('cost') ? 'cost' : 'stock';
+			const first = Number(a.dataset[field] ?? 0);
+			const second = Number(b.dataset[field] ?? 0);
+			return sortBy.endsWith('asc') ? first - second : second - first;
+		});
+		for (const element of sorted) container.append(element);
+	}
+
+	function renderInventory() {
+		const query = searchInput.value.trim().toLocaleLowerCase('es');
+		const selectedCategory = categoryFilter.value;
+		const selectedAvailability = availabilityFilter.value;
+		const visible = (element: HTMLElement) => {
+			const searchable = `${element.dataset.name ?? ''} ${element.dataset.id ?? ''}`.toLocaleLowerCase('es');
+			let detail: ArticleDetail | null = null;
+			try { detail = JSON.parse(element.dataset.detail ?? '') as ArticleDetail; } catch {}
+			const auditMatch = activeAudit === 'all' || (activeAudit === 'kits' && element.dataset.kit === 'true') || (activeAudit === 'critical' && (detail?.alertasCriticas.length ?? 0) > 0) || (activeAudit === 'out' && Number(element.dataset.stock ?? 0) <= 0);
+			return auditMatch && (!query || searchable.includes(query)) &&
+				(!selectedCategory || element.dataset.category === selectedCategory) &&
+				(!selectedAvailability || element.dataset.availability === selectedAvailability);
+		};
+		for (const element of inventoryElements) element.classList.toggle('hidden', !visible(element));
+		sortElements(tableElements, tableItems, sortOrder.value);
+		sortElements(cardElements, cardItems, sortOrder.value);
+		const visibleCount = tableElements.filter(visible).length;
+		resultCount.textContent = `Mostrando ${visibleCount} de ${tableElements.length}`;
+		const noResults = visibleCount === 0;
+		emptyState.classList.toggle('hidden', !noResults);
+		tableView.classList.toggle('hidden', noResults || activeView !== 'table');
+		cardsView.classList.toggle('hidden', noResults || activeView !== 'cards');
+	}
+
+	interface ArticleDetail {
+		id: string;
+		nombre: string;
+		categoria: string;
+		descripcion: string;
+		costoUnitario: number | null;
+		costoAcumulado: number;
+		dependencias: Array<{ id: string; cantidad: number; nombre: string | null; stock: number | null; disponibilidad: string | null; nivel: number; circular: boolean }>;
+		alertas: string[];
+		alertasCriticas: string[];
+		tieneImpactoInverso: boolean;
+		kitsAfectados: Array<{ id: string; nombre: string; disponibilidad: string }>;
+	}
+	const formatCurrency = new Intl.NumberFormat('es-CL', { style: 'currency', currency: 'CLP', maximumFractionDigits: 0 });
+	const formatNumber = new Intl.NumberFormat('es-CL');
+
+	function addMessage(list: HTMLUListElement, message: string, tone = 'text-stone-600 dark:text-zinc-400', marker = '·') {
+		const item = document.createElement('li');
+		item.className = 'flex items-start gap-2 rounded-lg border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/70 px-3 py-2.5 text-sm';
+		const dot = document.createElement('span');
+		dot.className = 'mt-0.5 shrink-0 font-bold ' + tone;
+		dot.textContent = marker;
+		const text = document.createElement('span');
+		text.className = tone;
+		text.textContent = message;
+		item.append(dot, text);
+		list.append(item);
+	}
+
+	function showArticleDetail(element: HTMLElement) {
+		const rawDetail = element.dataset.detail;
+		if (!rawDetail) return;
+		let detail: ArticleDetail;
+		try {
+			detail = JSON.parse(rawDetail) as ArticleDetail;
+		} catch {
+			return;
+		}
+		modalName.textContent = detail.nombre;
+		activeDetail = detail;
+		if (simulateStockout) simulateStockout.hidden = !detail.tieneImpactoInverso;
+		simulationNote?.classList.add('hidden');
+		for (const node of modalImpact.querySelectorAll<HTMLElement>('[data-simulated]')) { node.classList.remove('border-rose-500','bg-rose-500/10','text-rose-700','dark:text-rose-200'); node.removeAttribute('data-simulated'); }
+		modalId.textContent = detail.id;
+		modalCategory.textContent = detail.categoria;
+		if (flowCurrent) { flowCurrent.textContent = `${detail.nombre} · ${detail.id}`; flowCurrent.className = 'flow-node border-amber-500 text-amber-700 dark:text-amber-300'; }
+		modalDescription.textContent = detail.descripcion;
+		modalBaseCost.textContent = detail.costoUnitario === null ? 'Sin dato válido' : formatCurrency.format(detail.costoUnitario);
+		modalAccumulatedCost.textContent = formatCurrency.format(detail.costoAcumulado);
+
+		modalDependencies.replaceChildren();
+		if (detail.dependencias.length === 0) {
+			addMessage(modalDependencies, 'Este artículo no tiene insumos directos.', 'text-stone-500 dark:text-zinc-400');
+		} else {
+			for (const dependencia of detail.dependencias) {
+				const item = document.createElement('li');
+				item.className = 'relative rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/70 p-3';
+				item.style.marginLeft = `${Math.min(dependencia.nivel - 1, 5) * 12}px`;
+				const name = document.createElement('p');
+				name.className = 'text-sm font-medium text-stone-800 dark:text-zinc-200';
+				name.textContent = dependencia.nombre ?? `Dependencia inexistente (${dependencia.id})`;
+				const detailLine = document.createElement('p');
+				detailLine.className = 'mt-0.5 text-[11px] text-stone-500 dark:text-zinc-400';
+				detailLine.textContent = `${dependencia.id} · Cantidad requerida: ${formatNumber.format(dependencia.cantidad)} · Stock: ${dependencia.stock === null ? '—' : formatNumber.format(dependencia.stock)}`;
+				const status = document.createElement('span');
+				status.className = 'mt-2 inline-flex rounded-full border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-2 py-0.5 text-[11px] text-stone-700 dark:text-zinc-300';
+				status.textContent = dependencia.circular
+					? 'Dependencia circular'
+					: dependencia.disponibilidad ?? 'Dependencia inexistente';
+				item.append(name, detailLine, status);
+				modalDependencies.append(item);
+			}
+		}
+
+		modalAlerts.replaceChildren();
+		if (detail.alertas.length === 0) {
+			addMessage(modalAlerts, 'Sin alertas de auditoría.', 'text-emerald-700 dark:text-emerald-300', '✓');
+		} else {
+			for (const alerta of detail.alertas) {
+				const critica = detail.alertasCriticas.includes(alerta);
+				addMessage(modalAlerts, alerta, critica ? 'text-rose-700 dark:text-rose-300' : 'text-amber-300', critica ? '!' : '⚠');
+			}
+		}
+
+		modalImpact.replaceChildren();
+		if (detail.kitsAfectados.length === 0) {
+			addMessage(modalImpact, 'No hay kits dependientes registrados.', 'text-stone-500 dark:text-zinc-400');
+		} else {
+			for (const kit of detail.kitsAfectados) {
+				addMessage(modalImpact, `${kit.nombre} (${kit.id}) · ${kit.disponibilidad}`, 'text-amber-700 dark:text-amber-200', '↳');
+			}
+		}
+		const parentNode = document.querySelector<HTMLElement>('#dependency-flow > .flow-node');
+		if (parentNode) parentNode.textContent = detail.kitsAfectados.length ? `${detail.kitsAfectados.length} kits dependientes` : 'Sin kits dependientes';
+
+		activeTrigger = element;
+		articleModal.hidden = false;
+		articleModal.showModal();
+		articleModal.scrollTop = 0;
+	}
+	for (const button of auditButtons) button.addEventListener('click', () => {
+		activeAudit = button.dataset.audit ?? 'all';
+		for (const shortcut of auditButtons) shortcut.setAttribute('aria-pressed', String(shortcut.dataset.audit === activeAudit));
+		renderInventory();
+	});
+	simulateStockout?.addEventListener('click', () => {
+		if (!activeDetail) return;
+		simulationNote?.classList.remove('hidden');
+		for (const item of modalImpact.querySelectorAll<HTMLElement>('li')) {
+			item.classList.add('border','border-rose-500','bg-rose-500/10','text-rose-700','dark:text-rose-200');
+			item.dataset.simulated = 'true';
+		}
+		if (flowCurrent) flowCurrent.className = 'flow-node border-rose-500 bg-rose-500/10 text-rose-700 dark:text-rose-200';
+	});
+
+	function onInventoryClick(event: MouseEvent) {
+		if (!(event.target instanceof Element)) return;
+		const item = event.target.closest<HTMLElement>('[data-inventory-item]');
+		if (item) showArticleDetail(item);
+	}
+	function onInventoryKeydown(event: KeyboardEvent) {
+		if (event.key !== 'Enter' && event.key !== ' ') return;
+		if (!(event.target instanceof Element)) return;
+		const item = event.target.closest<HTMLElement>('[data-inventory-item]');
+		if (item) {
+			event.preventDefault();
+			showArticleDetail(item);
+		}
+	}
+
+	searchInput.addEventListener('input', renderInventory);
+	categoryFilter.addEventListener('change', renderInventory);
+	availabilityFilter.addEventListener('change', renderInventory);
+	sortOrder.addEventListener('change', renderInventory);
+	tableViewButton.addEventListener('click', () => {
+		activeView = 'table';
+		tableViewButton.setAttribute('aria-pressed', 'true');
+		cardsViewButton.setAttribute('aria-pressed', 'false');
+		tableViewButton.className = 'inline-flex items-center gap-2 rounded-md bg-slate-200 dark:bg-zinc-700 px-3 py-1.5 text-xs font-medium text-stone-900 dark:text-white transition';
+		cardsViewButton.className = 'inline-flex items-center gap-2 rounded-md px-3 py-1.5 text-xs font-medium text-stone-600 dark:text-zinc-400 transition hover:text-stone-900 dark:hover:text-white';
+		renderInventory();
+	});
+	cardsViewButton.addEventListener('click', () => {
+		activeView = 'cards';
+		tableViewButton.setAttribute('aria-pressed', 'false');
+		cardsViewButton.setAttribute('aria-pressed', 'true');
+		tableViewButton.className = 'inline-flex items-center gap-2 rounded-md px-3 py-1.5 text-xs font-medium text-stone-600 dark:text-zinc-400 transition hover:text-stone-900 dark:hover:text-white';
+		cardsViewButton.className = 'inline-flex items-center gap-2 rounded-md bg-slate-200 dark:bg-zinc-700 px-3 py-1.5 text-xs font-medium text-stone-900 dark:text-white transition';
+		renderInventory();
+	});
+	tableItems.addEventListener('click', onInventoryClick);
+	cardItems.addEventListener('click', onInventoryClick);
+	tableItems.addEventListener('keydown', onInventoryKeydown);
+	cardItems.addEventListener('keydown', onInventoryKeydown);
+	closeArticleModal.addEventListener('click', () => articleModal.close());
+	articleModal.addEventListener('click', (event) => {
+		if (event.target === articleModal) articleModal.close();
+	});
+	articleModal.addEventListener('close', () => {
+		articleModal.hidden = true;
+		activeTrigger?.focus();
+		activeTrigger = null;
+	});
+	renderInventory();
+}
+</script>
+	<style>
+  :root { scrollbar-color:#c9c5bd #FAF9F6; }
+  :root.dark { scrollbar-color:#514d48 #141413; }
+  body { background:#FAF9F6 !important; color:#1C1917 !important; }
+  .dark body { background:#0B0D12 !important; color:#FAF9F6 !important; }
+  .topbar { position:sticky; top:0; z-index:40; display:flex; height:3.5rem; align-items:center; justify-content:space-between; gap:1rem; padding:0 1.5rem; border-bottom:1px solid #E5E2DC; background:rgba(250,249,246,.96); backdrop-filter:blur(14px); }
+  .dark .topbar { border-color:#232836; background:rgba(11,13,18,.96); }
+  .brand { display:flex; min-width:max-content; align-items:center; gap:.65rem; color:#1C1917; text-decoration:none; }
+  .dark .brand { color:#FAF9F6; }
+  .brand-mark { display:grid; width:1.8rem; height:1.8rem; place-items:center; border:1px solid #D9775744; border-radius:.55rem; color:#B85D43; background:#D9775712; }
+  .dark .brand-mark { color:#E58A6F; }
+  .brand-mark svg { width:1.15rem; height:1.15rem; }
+  .brand-name { font-size:.9rem; font-weight:650; letter-spacing:-.02em; }
+  .brand-descriptor { margin-left:-.45rem; color:#A8A29E; font-size:.7rem; }
+  .dark .brand-descriptor { color:#a8a29e; }
+  .theme-button { display:inline-flex; align-items:center; gap:.45rem; border:1px solid #E5E2DC; border-radius:.55rem; padding:.42rem .65rem; color:#44403c; background:#fff; font-size:.7rem; font-weight:550; cursor:pointer; }
+  .dark .theme-button { border-color:#232836; color:#e4e4e7; background:#13161F; }
+  main { max-width:72rem !important; padding:1.5rem !important; }
+  main > section:first-child { display:grid !important; grid-template-columns:repeat(2,minmax(0,1fr)) !important; gap:0 !important; margin:0 0 1.25rem; border-top:1px solid #E5E2DC; border-bottom:1px solid #E5E2DC; background:transparent !important; }
+  .dark main > section:first-child { border-color:#232836; }
+  @media(min-width:1024px) { main > section:first-child { grid-template-columns:repeat(4,minmax(0,1fr)) !important; } }
+  main > section:first-child article { min-width:0; padding:1rem 1.1rem !important; border:0 !important; border-radius:0 !important; box-shadow:none !important; background:transparent !important; }
+  main > section:first-child article + article { border-left:1px solid #E5E2DC !important; }
+  .dark main > section:first-child article + article { border-color:#232836 !important; }
+  main > section:first-child article > div { position:relative; align-items:center !important; }
+  main > section:first-child article > div > div > p:first-child { color:#78716c; font-size:.66rem; letter-spacing:.07em; text-transform:uppercase; }
+  .dark main > section:first-child article > div > div > p:first-child { color:#a8a29e; }
+  main > section:first-child article > div > div > p:nth-child(2) { margin-top:.25rem !important; color:#1C1917; font-family:ui-monospace,monospace; font-size:1.45rem; font-weight:550; }
+  .dark main > section:first-child article > div > div > p:nth-child(2) { color:#FAF9F6; }
+  main > section:first-child article > div > div > p:nth-child(3) { display:none; }
+  main > section:first-child article > div > span { padding:.35rem !important; border-radius:50%; color:#A8A29E !important; background:transparent !important; }
+  main > section:first-child article > div > span svg { width:1rem; height:1rem; }
+  #tableView { margin-top:0 !important; overflow:visible !important; border:0 !important; border-radius:0 !important; background:transparent !important; box-shadow:none !important; }
+  .dark [class*="dark:bg-zinc-900"] { background-color:#13161F !important; }
+  .dark [class*="dark:bg-zinc-950"] { background-color:#0B0D12 !important; }
+  .dark [class*="dark:border-zinc-"] { border-color:#232836 !important; }
+  .dark [class*="dark:text-zinc-400"],.dark [class*="dark:text-zinc-500"] { color:#a1a1aa !important; }
+  .catalog-header { display:flex; flex-direction:column; gap:.9rem; padding:.75rem 0 1rem; border-bottom:1px solid #E5E2DC; }
+  .dark .catalog-header { border-color:#232836; }
+  .catalog-title { display:flex; align-items:baseline; gap:.65rem; }
+  .catalog-title .eyebrow { color:#A8A29E; font-size:.64rem; letter-spacing:.12em; text-transform:uppercase; }
+  .catalog-title h2 { margin:0; color:#1C1917; font-size:1.05rem; font-weight:600; }
+  .dark .catalog-title h2 { color:#FAF9F6; }
+  .catalog-controls { display:flex; flex-wrap:wrap; align-items:center; gap:.5rem; }
+  .quick-tabs { display:flex; align-items:center; gap:.2rem; border-bottom:1px solid #E5E2DC; margin-right:auto; }
+  .quick-tabs button,.view-switch button { border:0; border-bottom:2px solid transparent; padding:.55rem .65rem; color:#78716c; background:transparent; font-size:.73rem; white-space:nowrap; cursor:pointer; }
+  .quick-tabs button[aria-pressed="true"] { border-bottom-color:#D97757; color:#9A4F3C; font-weight:600; }
+  .dark .quick-tabs { border-color:#232836; }
+  .dark .quick-tabs button,.dark .view-switch button { color:#a8a29e; }
+  .dark .quick-tabs button[aria-pressed="true"] { border-color:#D97757; color:#E58A6F; }
+  .search-wrap input,.catalog-controls select { height:2.15rem; border:1px solid #E5E2DC; border-radius:.45rem; padding:0 .6rem; color:#1C1917; background:#fff; font-size:.7rem; outline:none; }
+  .search-wrap input { width:12rem; }
+  .search-wrap input:focus,.catalog-controls select:focus { border-color:#D97757; box-shadow:0 0 0 2px #D9775718; }
+  .dark .search-wrap input,.dark .catalog-controls select { border-color:#232836; color:#FAF9F6; background:#13161F; }
+  .result-count { margin:0 .25rem; color:#78716c; font-size:.67rem; white-space:nowrap; }
+  .dark .result-count { color:#a8a29e; }
+  .view-switch { display:flex; border:1px solid #E5E2DC; border-radius:.45rem; overflow:hidden; }
+  .view-switch button { padding:.48rem .55rem; border-bottom:0; }
+  .view-switch button[aria-pressed="true"] { color:#9A4F3C; background:#D9775712; }
+  .dark .view-switch { border-color:#232836; }
+  .dark .view-switch button[aria-pressed="true"] { color:#E58A6F; background:#D9775718; }
+  #tableView > .overflow-x-auto { overflow-x:auto; }
+  #tableView table { border-collapse:collapse; }
+  #tableView thead { position:static; background:transparent !important; }
+  #tableView th { padding:.65rem 1rem; color:#A8A29E; font-size:.62rem; letter-spacing:.1em; }
+  #tableItems { border-color:#E5E2DC !important; }
+  .dark #tableItems { border-color:#232836 !important; }
+  #tableItems td { padding:.7rem 1rem !important; }
+  #tableItems tr { border-bottom:1px solid #E5E2DC; }
+  .dark #tableItems tr { border-color:#232836; }
+  #tableItems tr:hover { background:#F1EFEA; }
+  .dark #tableItems tr:hover { background:#1b202b; }
+  #tableItems tr[data-stock-risk="true"],.aether-card[data-stock-risk="true"] { background:#fff1f2 !important; }
+  #tableItems tr[data-stock-risk="true"]:hover,.aether-card[data-stock-risk="true"]:hover { background:#ffe4e6 !important; }
+  .dark #tableItems tr[data-stock-risk="true"],.dark .aether-card[data-stock-risk="true"] { background:#2a171d !important; }
+  .dark #tableItems tr[data-stock-risk="true"]:hover,.dark .aether-card[data-stock-risk="true"]:hover { background:#351b23 !important; }
+  .aether-card:hover:not([data-stock-risk="true"]) { background:#f5f3ef !important; }
+  .dark .aether-card:hover:not([data-stock-risk="true"]) { background:#191d27 !important; }
+  .topbar button,.quick-tabs button,.view-switch button,#close-article-modal { transition:color 150ms,background-color 150ms,border-color 150ms; }
+  .aether-card { position:relative; padding:1rem !important; border:1px solid #E5E2DC !important; border-top:2px solid #D97757 !important; border-radius:.65rem !important; background:#fff !important; box-shadow:0 1px 3px #1c191708 !important; }
+  .dark .aether-card { border-color:#232836 !important; border-top-color:#D97757 !important; background:#13161F !important; box-shadow:none !important; }
+  .category-tag { position:absolute; top:.75rem; right:.8rem; max-width:45%; overflow:hidden; border:1px solid #E5E2DC; border-radius:999px; padding:.22rem .45rem; color:#78716c; background:#FAF9F6; font-size:.58rem; letter-spacing:.04em; text-overflow:ellipsis; white-space:nowrap; }
+  .dark .category-tag { border-color:#232836; color:#c4bfb7; background:#0B0D12; }
+  .aether-card > div:first-of-type { padding-top:.75rem; }
+  .barcode { display:block; width:4rem; height:1.1rem; margin-top:.7rem; opacity:.55; background:repeating-linear-gradient(90deg,#78716c 0 1px,transparent 1px 3px,#78716c 3px 5px,transparent 5px 7px); }
+  .dark .barcode { background:repeating-linear-gradient(90deg,#a8a29e 0 1px,transparent 1px 3px,#a8a29e 3px 5px,transparent 5px 7px); }
+  .font-mono,[data-stock],td:nth-child(4),td:nth-child(5) { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-variant-numeric:tabular-nums; }
+  .flow-node { border:1px solid #E5E2DC; border-radius:.65rem; padding:.65rem .8rem; background:#fff; color:#44403c; font-size:.75rem; }
+  .dark .flow-node { border-color:#232836; background:#13161F; color:#e7e5e4; }
+  .flow-connector { width:1px; height:1rem; margin-left:1rem; background:#c4bfb7; }
+  @media(max-width:760px) { .catalog-controls { gap:.35rem; } .quick-tabs { order:0; width:100%; overflow-x:auto; } .search-wrap { flex:1; } .search-wrap input { width:100%; } .catalog-controls select { max-width:9rem; } .catalog-title { align-items:flex-start; flex-direction:column; gap:.2rem; } main { padding:1rem .75rem !important; } }
+</style>
+	</body>
+</html>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
